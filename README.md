@@ -12,6 +12,8 @@
 
 [English](README.en.md) · [中文使用说明](docs/USER_GUIDE.zh-CN.md) · [离线恢复说明](docs/OFFLINE_RESTORE.zh-CN.md)
 
+**换电脑前先看：** [在 ENHE 官网查看 Windows 换机与备份说明](https://www.enhe-tech.com.cn/software/codex?utm_source=github&utm_medium=referral&utm_campaign=codex_backup_7d)，了解哪些项目和工作资料值得保留、哪些登录状态不能迁移。开源安装包仍可从 [GitHub Releases](https://github.com/yangjing6213-dev/Codex-Backup/releases) 获取。
+
 ## 一、这个项目是什么？
 
 Codex Backup 是一个独立的 Windows x64 本地优先 Codex 项目和数据备份、恢复和离线迁移工具。无需云端配置即可备份。0.1.15 修复异常退出后残留任务锁阻止备份的问题，并分别说明任务正在运行、锁访问失败和自动备份计划任务失败；项目内部链接备份和迁移页面布局修复继续保留。
