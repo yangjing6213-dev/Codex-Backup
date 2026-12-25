@@ -95,7 +95,7 @@ Codex 数据位置：C:\Users\<用户>\.codex
 
 ## 六、安装与快速开始
 
-1. 前往 [GitHub Releases 安装包下载页](https://github.com/yangjing6213-dev/Codex-Backup/releases) 查看实际已发布版本。0.1.15 发布后资产为 [Windows x64 安装包](https://github.com/yangjing6213-dev/Codex-Backup/releases/download/v0.1.15/ENHE.Codex.Backup_0.1.15_x64-setup.exe) 和 [SHA-256 校验文件](https://github.com/yangjing6213-dev/Codex-Backup/releases/download/v0.1.15/ENHE.Codex.Backup_0.1.15_x64-setup.exe.sha256)。安装包未进行代码签名；安装前请核对 SHA-256 校验值。
+1. 前往 [GitHub Releases 安装包下载页](https://github.com/yangjing6213-dev/Codex-Backup/releases) 查看实际已发布版本。已发布的 v0.1.15 提供 [Windows x64 安装包](https://github.com/yangjing6213-dev/Codex-Backup/releases/download/v0.1.15/ENHE.Codex.Backup_0.1.15_x64-setup.exe) 和 [SHA-256 校验文件](https://github.com/yangjing6213-dev/Codex-Backup/releases/download/v0.1.15/ENHE.Codex.Backup_0.1.15_x64-setup.exe.sha256)。安装包未进行代码签名；安装前请核对 SHA-256 校验值。
 2. 使用 PowerShell 计算安装包 SHA-256，并与校验文件比对。
 3. 运行安装包，按 Windows 当前用户范围完成安装。
 4. 首次启动后确认本机数据位置；云端保持关闭即可完成本地备份。
@@ -159,7 +159,7 @@ tests/                      隔离测试与文档契约测试
 
 ## 十一、版本说明
 
-当前版本：`0.1.15`。任务锁改为由正在运行的进程持有，进程退出后自动释放；不会因任务运行超过一天而删除正在使用的锁。有效的旧版残留锁会确认原进程状态后恢复。备份占用、锁访问和计划任务失败分别提供原因、处理建议与技术详情。项目内部链接备份和迁移页面防重叠修复继续保留。详见 [版本更新说明](CHANGELOG.md)。新版检查通过后发布未签名 Windows x64 安装包及 SHA-256 文件，保留旧版本。实际检查与发布状态见 [STATUS](docs/STATUS.md)；真实 OneDrive、第二设备和真实会话续接仍未验证。
+当前版本：`0.1.15`。任务锁改为由正在运行的进程持有，进程退出后自动释放；不会因任务运行超过一天而删除正在使用的锁。有效的旧版残留锁会确认原进程状态后恢复。备份占用、锁访问和计划任务失败分别提供原因、处理建议与技术详情。项目内部链接备份和迁移页面防重叠修复继续保留。详见 [版本更新说明](CHANGELOG.md)。v0.1.15 已发布未签名 Windows x64 安装包及 SHA-256 文件，保留旧版本。实际检查与发布状态见 [STATUS](docs/STATUS.md)；真实 OneDrive、第二设备和真实会话续接仍未验证。
 
 ## 十二、相关项目
 
