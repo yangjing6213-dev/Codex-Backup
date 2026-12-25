@@ -63,7 +63,7 @@ Projects includes a Request administrator permission for restricted folders opti
 
 ## 6. Installation
 
-1. Open [GitHub Releases](https://github.com/yangjing6213-dev/Codex-Backup/releases) for actually published versions. After publication, the 0.1.15 assets will be the [Windows x64 installer](https://github.com/yangjing6213-dev/Codex-Backup/releases/download/v0.1.15/ENHE.Codex.Backup_0.1.15_x64-setup.exe) and [SHA-256 checksum](https://github.com/yangjing6213-dev/Codex-Backup/releases/download/v0.1.15/ENHE.Codex.Backup_0.1.15_x64-setup.exe.sha256). The installer is unsigned; verify its SHA-256 before installation.
+1. Open [GitHub Releases](https://github.com/yangjing6213-dev/Codex-Backup/releases) for actually published versions. The published v0.1.15 release provides the [Windows x64 installer](https://github.com/yangjing6213-dev/Codex-Backup/releases/download/v0.1.15/ENHE.Codex.Backup_0.1.15_x64-setup.exe) and [SHA-256 checksum](https://github.com/yangjing6213-dev/Codex-Backup/releases/download/v0.1.15/ENHE.Codex.Backup_0.1.15_x64-setup.exe.sha256). The installer is unsigned; verify its SHA-256 before installation.
 2. Compare the installer SHA-256 with the sidecar in PowerShell.
 3. Run the installer for the Windows current user.
 4. Confirm the local data location on first launch; cloud may remain off.
@@ -139,7 +139,7 @@ See [COMPATIBILITY](docs/COMPATIBILITY.md), [UPSTREAM](docs/UPSTREAM.md), and [A
 
 ## 11. Version
 
-Current version: `0.1.15`. Worker ownership is protected by an exclusive process-held file lock that is released on exit, not removed because of task age. Valid legacy locks are recovered only after their owner is confirmed inactive. Active operations, lock-access failures and scheduled-task failures have separate bilingual causes, remedies and technical details. Do not manually delete a lock held by a running operation. Safe internal project-link backups and migration-page layout fixes are retained. See the [changelog](CHANGELOG.md). After verification, the release will contain only the unsigned Windows x64 installer and SHA-256 sidecar, retaining previous releases. See [STATUS](docs/STATUS.md) for actual verification and publication state. Live OneDrive, second-device and real-account continuation remain unverified.
+Current version: `0.1.15`. Worker ownership is protected by an exclusive process-held file lock that is released on exit, not removed because of task age. Valid legacy locks are recovered only after their owner is confirmed inactive. Active operations, lock-access failures and scheduled-task failures have separate bilingual causes, remedies and technical details. Do not manually delete a lock held by a running operation. Safe internal project-link backups and migration-page layout fixes are retained. See the [changelog](CHANGELOG.md). The published v0.1.15 release provides the unsigned Windows x64 installer and SHA-256 sidecar; previous releases are retained. See [STATUS](docs/STATUS.md) for actual verification and publication state. Live OneDrive, second-device and real-account continuation remain unverified.
 
 ## 12. Related projects
 
