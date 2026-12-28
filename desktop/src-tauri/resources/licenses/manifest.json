@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "applicationVersion": "0.1.15",
+  "target": "x86_64-pc-windows-msvc",
+  "noticePolicy": "Preserve exact upstream notices; refresh after dependency changes. Not a legal certification.",
+  "notices": [
+    {
+      "path": "LICENSE.txt",
+      "bytes": 1086,
+      "sha256": "de1103eb660788e988b1b8c88388de08bd5f4645abd4d3ec30512ff990808051"
+    },
+    {
+      "path": "THIRD-PARTY-NOTICES.txt",
+      "bytes": 24784,
+      "sha256": "74d1211613a4e16588b3f2bb29cb6788572acaa8f6fd6a48134933ef1fa454b7"
+    },
+    {
+      "path": "JS-THIRD-PARTY-NOTICES.txt",
+      "bytes": 29333,
+      "sha256": "50b0bc1885b7868287e889eb583d91faaf4090934deb0c2db3992be80154993b"
+    },
+    {
+      "path": "RUST-THIRD-PARTY-NOTICES.txt",
+      "bytes": 4718947,
+      "sha256": "af3e64aa649bfa98b870e1ab16372db68986fc65cfb91adb68f182cc1ba5691c"
+    },
+    {
+      "path": "GO-THIRD-PARTY-NOTICES.txt",
+      "bytes": 1794157,
+      "sha256": "f9f5c2e7789c19260fec372570571985b05bc4c4fc854f89a1e5c33547845d67"
+    }
+  ],
+  "sourceMaterials": [
+    {
+      "path": "RCLONE-LGPL-SOURCE-AND-RELINKING.txt",
+      "bytes": 2397,
+      "sha256": "e139bf60afa76443d4ebb5c8e7bc1eb7d9b65f86b4ac5d7ea418a9c04f0452da"
+    },
+    {
+      "path": "RCLONE-BUILD-MANIFEST.json",
+      "bytes": 2947,
+      "sha256": "dc772204cc3e9a3ff25473d9b2818ec5765c1facd85bd9bc01241ae43b3ae213"
+    },
+    {
+      "path": "RCLONE-LGPL-SOURCE-BUNDLE.zip",
+      "bytes": 17963997,
+      "sha256": "c4f00a819d416ecb269f529f306a398fa64c3d03d6f399c2c396e94d380ce831"
+    }
+  ],
+  "inputs": [
+    {
+      "path": "LICENSE",
+      "hashMode": "utf8-lf",
+      "sha256": "082c2611a92b9190c714993362d4cbbdbaf0b9a8635c581d97efe1e2c4c05983"
+    },
+    {
+      "path": "desktop/pnpm-lock.yaml",
+      "hashMode": "utf8-lf",
+      "sha256": "200c62ee1b650348f8106c35995ea3a8d529cbdd38e077e2adfd33be9ebbac0f"
+    },
+    {
+      "path": "desktop/src-tauri/Cargo.lock",
+      "hashMode": "utf8-lf",
+      "sha256": "9ed53efe4d9ceaf21e78a171d4b006d8ff34284ab73084d574ca350349c14c03"
+    },
+    {
+      "path": "desktop/src-tauri/resources/restic.exe",
+      "hashMode": "raw",
+      "sha256": "b0dd1fd21eea5d8fe1325f55f7118213c21f36de8a261e04c0624a5ab9fd7830"
+    },
+    {
+      "path": "desktop/src-tauri/resources/rclone.exe",
+      "hashMode": "raw",
+      "sha256": "033eee51c9ad47c2de2624b6674d355274bcd6cf0027a5f85db4437ba24ae81c"
+    }
+  ]
+}
