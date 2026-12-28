@@ -1,5 +1,15 @@
 # ENHE Codex Backup
 
+> Back up Codex projects and work context on Windows, then review, restore or migrate the copy offline.
+
+![Rust](https://img.shields.io/badge/Rust-000000?style=flat-square&logo=rust&logoColor=white) ![Tauri](https://img.shields.io/badge/Tauri-24C8DB?style=flat-square&logo=tauri&logoColor=white) ![React](https://img.shields.io/badge/React-61DAFB?style=flat-square&logo=react&logoColor=white) ![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white) ![Vite](https://img.shields.io/badge/Vite-646CFF?style=flat-square&logo=vite&logoColor=white) [![MIT](https://img.shields.io/badge/MIT-yellowgreen?style=flat-square)](LICENSE)
+
+
+![Project cover](assets/portfolio-promo-2026-11-02/cover-en.jpg)
+
+中文封面与配图：[封面](assets/portfolio-promo-2026-11-02/cover-zh.jpg) · [配图](assets/portfolio-promo-2026-11-02/overview-zh.jpg)
+
+
 [中文](README.md) · [English user guide](docs/USER_GUIDE.en.md)
 
 ## 1. What is this repository?
@@ -33,6 +43,11 @@ ENHE Codex Backup is an independent Windows x64 local-first backup, restore, and
 It puts data backup and device migration into one local-first workflow, reducing dependence on cloud accounts and networks while preserving Git/worktree context and uncommitted work.
 
 ## 5. Example result
+### Workflow illustration (concept only)
+
+![Project workflow concept illustration](assets/portfolio-promo-2026-11-02/overview-en.jpg)
+
+> AI-generated concept illustration: workflow only, not a real interface, runtime data, or result.
 
 ```text
 Codex data location: C:\Users\<user>\.codex
@@ -48,7 +63,7 @@ Projects includes a Request administrator permission for restricted folders opti
 
 ## 6. Installation
 
-1. Open [GitHub Releases](https://github.com/yangjing6213-dev/Codex-Backup/releases) for actually published versions. After publication, the 0.1.15 assets will be the [Windows x64 installer](https://github.com/yangjing6213-dev/Codex-Backup/releases/download/v0.1.15/ENHE.Codex.Backup_0.1.15_x64-setup.exe) and [SHA-256 checksum](https://github.com/yangjing6213-dev/Codex-Backup/releases/download/v0.1.15/ENHE.Codex.Backup_0.1.15_x64-setup.exe.sha256). The installer is unsigned; verify its SHA-256 before installation.
+1. Open [GitHub Releases](https://github.com/yangjing6213-dev/Codex-Backup/releases) for actually published versions. The published v0.1.15 release provides the [Windows x64 installer](https://github.com/yangjing6213-dev/Codex-Backup/releases/download/v0.1.15/ENHE.Codex.Backup_0.1.15_x64-setup.exe) and [SHA-256 checksum](https://github.com/yangjing6213-dev/Codex-Backup/releases/download/v0.1.15/ENHE.Codex.Backup_0.1.15_x64-setup.exe.sha256). The installer is unsigned; verify its SHA-256 before installation.
 2. Compare the installer SHA-256 with the sidecar in PowerShell.
 3. Run the installer for the Windows current user.
 4. Confirm the local data location on first launch; cloud may remain off.
@@ -124,7 +139,7 @@ See [COMPATIBILITY](docs/COMPATIBILITY.md), [UPSTREAM](docs/UPSTREAM.md), and [A
 
 ## 11. Version
 
-Current version: `0.1.15`. Worker ownership is protected by an exclusive process-held file lock that is released on exit, not removed because of task age. Valid legacy locks are recovered only after their owner is confirmed inactive. Active operations, lock-access failures and scheduled-task failures have separate bilingual causes, remedies and technical details. Do not manually delete a lock held by a running operation. Safe internal project-link backups and migration-page layout fixes are retained. See the [changelog](CHANGELOG.md). After verification, the release will contain only the unsigned Windows x64 installer and SHA-256 sidecar, retaining previous releases. See [STATUS](docs/STATUS.md) for actual verification and publication state. Live OneDrive, second-device and real-account continuation remain unverified.
+Current version: `0.1.15`. Worker ownership is protected by an exclusive process-held file lock that is released on exit, not removed because of task age. Valid legacy locks are recovered only after their owner is confirmed inactive. Active operations, lock-access failures and scheduled-task failures have separate bilingual causes, remedies and technical details. Do not manually delete a lock held by a running operation. Safe internal project-link backups and migration-page layout fixes are retained. See the [changelog](CHANGELOG.md). The published v0.1.15 release provides the unsigned Windows x64 installer and SHA-256 sidecar; previous releases are retained. See [STATUS](docs/STATUS.md) for actual verification and publication state. Live OneDrive, second-device and real-account continuation remain unverified.
 
 ## 12. Related projects
 

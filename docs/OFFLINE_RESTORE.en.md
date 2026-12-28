@@ -4,6 +4,18 @@ This guide does not require a GPT login, a website, or the original app cache. Y
 
 Offline recovery here means file recovery, excluding online model verification. This documentation covers 0.1.14 (2026-09-29); build/installation evidence in [STATUS](STATUS.md) does not replace recovery acceptance. Real-account, second-device and native UI checks are `NOT_RUN`.
 
+## Three checks before switching Windows PCs
+
+1. **List what you need to take with you.** Record project paths, Git history, uncommitted changes, and local Codex work data. Save the output of `git status --short` for important projects on the old PC so you can compare it after restoring. Copying code files alone does not back up all of this information; a remote Git repository does not include uncommitted or unpushed work.
+2. **Restore one sample before overwriting anything.** On the old PC or the target Windows PC, choose a new restore directory and restore one representative, non-sensitive project from your backup. Compare its uncommitted changes, a few key files, and selected Codex data with your list. If the backup is marked `partial`, investigate what is missing rather than treating it as a complete copy.
+3. **Deal with the old PC last.** Confirm you can open the data in the new location and that the backup and recovery password still work before considering clearing the old disk. Do not share passwords, `.env` files, or private keys. Verify account sign-in and original-chat continuation separately; file recovery does not mean your account has migrated.
+
+### Can the original Codex chat continue after restoring files?
+
+Readable history only confirms that you have material to refer to. On the new PC, try opening one non-sensitive original conversation in the Codex desktop app. If the chat footer shows a run location, confirm it points to the new PC, then check the associated project and one non-sensitive attachment. If it still points to the old PC, you are using the old PC remotely, not continuing on the new PC.
+
+To use the official chat handoff, connect the new PC first and have the same Git repository saved on both PCs (the same subdirectory on both if that is where the project lives). See the [OpenAI chat handoff guide](https://learn.chatgpt.com/docs/remote-connections#hand-off-a-chat-between-hosts). If you can only find the history text or cannot confirm continuation of the original chat, record it as "history readable, continuation unverified" and keep the original backup and old PC.
+
 ## Restore with the app
 
 1. Move the complete local repository to a local disk on the new device; do not place it inside the restore target.
