@@ -2,6 +2,8 @@ const WORKFLOW_SOURCE: &str = include_str!("../src/workflow.rs");
 const APP_SOURCE: &str = include_str!("../src/lib.rs");
 
 const COMMANDS: &[&str] = &[
+    "start_migrate_and_connect",
+    "get_migration_job",
     "discover_codex",
     "create_package",
     "inspect_package",
@@ -13,9 +15,13 @@ const COMMANDS: &[&str] = &[
     "open_restored_thread",
     "pick_directory",
     "discover_local_candidates",
+    "count_project_files",
+    "request_admin_local_discovery",
 ];
 
 const REGISTERED_COMMANDS: &[&str] = &[
+    "start_migrate_and_connect",
+    "get_migration_job",
     "discover_codex",
     "create_package",
     "inspect_package",
@@ -27,12 +33,14 @@ const REGISTERED_COMMANDS: &[&str] = &[
     "open_restored_thread",
     "pick_directory",
     "discover_local_candidates",
+    "count_project_files",
     "cancel_local_discovery",
+    "request_admin_local_discovery",
 ];
 
 #[test]
-fn desktop_registers_exactly_the_twelve_reviewed_commands() {
-    assert_eq!(WORKFLOW_SOURCE.matches("#[tauri::command]").count(), 12);
+fn desktop_registers_exactly_the_sixteen_reviewed_commands() {
+    assert_eq!(WORKFLOW_SOURCE.matches("#[tauri::command]").count(), 16);
     for command in REGISTERED_COMMANDS {
         assert!(
             APP_SOURCE.contains(&format!("workflow::{command}")),

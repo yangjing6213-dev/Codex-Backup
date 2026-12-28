@@ -1,15 +1,21 @@
 use crate::core::error::{ErrorCode, RehomeError};
+use crate::core::project_links::{
+    has_redirect_ancestor, is_filesystem_redirect, walk_project_tree, ProjectTreeEvent,
+    ProjectTreeIssue,
+};
 use chrono::{SecondsFormat, Utc};
 use rusqlite::{backup::Backup, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     time::Duration,
 };
 use tempfile::{Builder, NamedTempFile};
@@ -22,7 +28,10 @@ const PAYLOAD_ROOT: &str = "enhe-payload";
 const SQLITE_SIDECAR_ROOT: &str = ".enhe-sqlite-sidecars";
 const RESTIC_TAG: &str = "enhe-codex-backup";
 const HASH_BUFFER_BYTES: usize = 64 * 1024;
-const MAX_JSONL_RECORD_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LocalBackupRequest {
@@ -50,15 +59,41 @@ pub struct BackupManifest {
     pub byte_count: u64,
     pub fingerprint: String,
     pub exclusions: Vec<BackupIssue>,
+    #[serde(default)]
+    pub notices: Vec<BackupIssue>,
+    #[serde(default)]
+    pub integrity_warnings: Vec<BackupIssue>,
     pub missing: Vec<BackupIssue>,
     pub integrity_status: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupIssueKind {
+    SecurityExclusion,
+    RebuildableDependency,
+    RuntimeEphemeral,
+    TestArtifact,
+    JsonlIntegrity,
+    MissingSource,
+    EnumerationFailure,
+    CopyFailure,
+    FilesystemRedirect,
+    ExternalProjectLink,
+    LinkTargetUnavailable,
+    LinkCycle,
+    UnsupportedEntry,
+    #[default]
+    LegacyUnknown,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackupIssue {
     pub path: String,
     pub reason: String,
     pub bytes: u64,
+    #[serde(default)]
+    pub kind: BackupIssueKind,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -76,7 +111,13 @@ pub struct LocalSnapshotSummary {
     pub created_at: String,
     pub file_count: u64,
     pub byte_count: u64,
+    #[serde(default = "default_integrity_status")]
+    pub integrity_status: String,
     pub complete: bool,
+}
+
+fn default_integrity_status() -> String {
+    "complete".to_owned()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -86,6 +127,10 @@ pub struct LocalRestoreReport {
     pub restored_files: u64,
     pub restored_bytes: u64,
     pub complete: bool,
+    pub exclusions: Vec<BackupIssue>,
+    pub notices: Vec<BackupIssue>,
+    pub integrity_warnings: Vec<BackupIssue>,
+    pub integrity_status: String,
     pub missing: Vec<BackupIssue>,
 }
 
@@ -100,20 +145,27 @@ struct StageStats {
     files: u64,
     bytes: u64,
     exclusions: Vec<BackupIssue>,
+    notices: Vec<BackupIssue>,
+    integrity_warnings: Vec<BackupIssue>,
     missing: Vec<BackupIssue>,
     git_metadata_paths: Vec<String>,
 }
 
-/// Complete backups keep Git metadata and lock/manifest files needed to rebuild a project.
-/// Only credentials, redirects, caches and known runtime state are excluded here.
-pub fn is_excluded_backup_path(path: &Path) -> bool {
-    let components: Vec<String> = path
-        .iter()
-        .map(|component| component.to_string_lossy().to_ascii_lowercase())
-        .collect();
-    let name = components.last().map(String::as_str).unwrap_or_default();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodexPathDisposition {
+    Include,
+    SecurityExclusion,
+    Notice(BackupIssueKind),
+}
 
-    if matches!(
+fn lowercase_components(path: &Path) -> Vec<String> {
+    path.iter()
+        .map(|component| component.to_string_lossy().to_ascii_lowercase())
+        .collect()
+}
+
+fn is_codex_credential_path(_components: &[String], name: &str) -> bool {
+    matches!(
         name,
         "auth.json"
             | "cookies"
@@ -123,36 +175,154 @@ pub fn is_excluded_backup_path(path: &Path) -> bool {
             | "credentials.json"
             | "credentials.db"
             | "secrets.json"
-    ) {
-        return true;
+            | "id_rsa"
+            | "id_ed25519"
+            | "private.key"
+            | "private.pem"
+    ) || name == ".env"
+        || (name.starts_with(".env.") && name != ".env.example")
+}
+
+fn is_codex_runtime_or_cache_path(components: &[String], name: &str) -> bool {
+    name.ends_with(".pid")
+        || name.ends_with(".sock")
+        || name.ends_with(".lock.runtime")
+        || match components {
+            [directory, filename] if directory == "thread-writer-locks" => filename
+                .strip_suffix(".lock")
+                .is_some_and(|id| id.len() == 36 && Uuid::parse_str(id).is_ok()),
+            [tmp, arg0, directory, filename] => {
+                tmp == "tmp"
+                    && arg0 == "arg0"
+                    && directory
+                        .strip_prefix("codex-arg0")
+                        .is_some_and(|suffix| !suffix.is_empty())
+                    && filename == ".lock"
+            }
+            _ => false,
+        }
+        || components.iter().any(|component| {
+            matches!(
+                component.as_str(),
+                "node_modules"
+                    | ".venv"
+                    | "venv"
+                    | "__pycache__"
+                    | ".codex-cache"
+                    | ".pytest_cache"
+                    | ".mypy_cache"
+            )
+        })
+}
+
+fn codex_path_disposition(relative: &Path) -> CodexPathDisposition {
+    let components = lowercase_components(relative);
+    let name = components.last().map(String::as_str).unwrap_or_default();
+    if is_codex_credential_path(&components, name) {
+        CodexPathDisposition::SecurityExclusion
+    } else if is_codex_runtime_or_cache_path(&components, name) {
+        CodexPathDisposition::Notice(BackupIssueKind::RuntimeEphemeral)
+    } else {
+        CodexPathDisposition::Include
     }
-    if matches!(
-        name,
-        "id_rsa" | "id_ed25519" | "private.key" | "private.pem"
-    ) {
-        return true;
+}
+
+/// Codex-home policy only. Full encrypted project backups use `SourcePolicy::Project`.
+pub fn is_excluded_backup_path(path: &Path) -> bool {
+    codex_path_disposition(path) != CodexPathDisposition::Include
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourcePolicy {
+    Project,
+    Codex,
+}
+
+impl SourcePolicy {
+    fn excludes(self, relative: &Path) -> bool {
+        self == Self::Codex && codex_path_disposition(relative) != CodexPathDisposition::Include
     }
-    if name == ".env" || (name.starts_with(".env.") && name != ".env.example") {
-        return true;
+}
+
+#[cfg(test)]
+fn redirect_notice_kind(relative: &Path) -> Option<BackupIssueKind> {
+    let components = lowercase_components(relative);
+    if components
+        .iter()
+        .any(|component| component == ".local-audit")
+    {
+        Some(BackupIssueKind::TestArtifact)
+    } else if components
+        .iter()
+        .any(|component| matches!(component.as_str(), "node_modules" | ".pnpm"))
+    {
+        Some(BackupIssueKind::RebuildableDependency)
+    } else {
+        None
     }
-    if matches!(name, "node_modules" | ".venv" | "venv" | "__pycache__") {
-        return true;
+}
+
+fn backup_issue(
+    path: &Path,
+    reason: impl Into<String>,
+    bytes: u64,
+    kind: BackupIssueKind,
+) -> BackupIssue {
+    BackupIssue {
+        path: path.display().to_string(),
+        reason: reason.into(),
+        bytes,
+        kind,
     }
-    if name.ends_with(".pid") || name.ends_with(".sock") || name.ends_with(".lock.runtime") {
-        return true;
+}
+
+fn project_link_issue_reason(issue: &ProjectTreeIssue) -> String {
+    match issue {
+        ProjectTreeIssue::External { target, .. } => format!(
+            "项目外部链接目标未自动纳入备份：{}；请将目标作为单独项目添加",
+            target.display()
+        ),
+        ProjectTreeIssue::Unavailable { .. } => {
+            "项目链接目标不存在或当前不可读取；检查目标路径和权限后重试".into()
+        }
+        ProjectTreeIssue::Cycle { target, .. } => format!(
+            "项目链接形成循环，未继续跟随目标：{}；请移除循环链接后重试",
+            target.display()
+        ),
+        ProjectTreeIssue::Enumeration { .. } => {
+            "项目链接目标目录无法完整读取；检查目录权限后重试".into()
+        }
+        ProjectTreeIssue::Unsupported { .. } => {
+            "项目链接目标不是可备份的普通文件或目录；转换后重试".into()
+        }
     }
-    components.iter().any(|component| {
-        matches!(
-            component.as_str(),
-            "node_modules"
-                | ".venv"
-                | "venv"
-                | "__pycache__"
-                | ".codex-cache"
-                | ".pytest_cache"
-                | ".mypy_cache"
-        )
-    })
+}
+
+fn project_link_issue_kind(issue: &ProjectTreeIssue) -> BackupIssueKind {
+    match issue {
+        ProjectTreeIssue::External { .. } => BackupIssueKind::ExternalProjectLink,
+        ProjectTreeIssue::Unavailable { .. } | ProjectTreeIssue::Enumeration { .. } => {
+            BackupIssueKind::LinkTargetUnavailable
+        }
+        ProjectTreeIssue::Cycle { .. } => BackupIssueKind::LinkCycle,
+        ProjectTreeIssue::Unsupported { .. } => BackupIssueKind::UnsupportedEntry,
+    }
+}
+
+fn project_link_issue(issue: &ProjectTreeIssue) -> BackupIssue {
+    let path = match issue {
+        ProjectTreeIssue::External { path, .. }
+        | ProjectTreeIssue::Unavailable { path }
+        | ProjectTreeIssue::Cycle { path, .. }
+        | ProjectTreeIssue::Enumeration { path }
+        | ProjectTreeIssue::Unsupported { path } => path,
+    };
+    backup_issue(
+        path,
+        project_link_issue_reason(issue),
+        0,
+        project_link_issue_kind(issue),
+    )
 }
 
 pub fn payload_relative_path(
@@ -180,25 +350,46 @@ pub fn payload_relative_path(
 }
 
 pub fn file_fingerprint(root: &Path) -> Result<String, RehomeError> {
-    let mut records = BTreeMap::new();
-    let entries = WalkDir::new(root).follow_links(false).into_iter();
-    for entry in entries {
-        let entry = entry.map_err(|error| backup_io("fingerprint", error))?;
-        let relative = entry
-            .path()
-            .strip_prefix(root)
-            .map_err(|_| unsafe_path("fingerprint path escaped its root"))?;
-        if relative.as_os_str().is_empty() || is_excluded_backup_path(relative) {
-            continue;
-        }
-        let file_type = entry.file_type();
-        if file_type.is_symlink() || !file_type.is_file() {
-            continue;
-        }
-        let digest = hash_file(entry.path())?;
-        let relative = normalize_relative(relative)?;
-        records.insert(relative, digest);
+    fingerprint_tree(root, SourcePolicy::Project)
+}
+
+fn fingerprint_tree(root: &Path, policy: SourcePolicy) -> Result<String, RehomeError> {
+    if has_redirect_ancestor(root).map_err(|error| backup_io("inspect fingerprint root", error))?
+        || !root.is_dir()
+    {
+        return Err(unsafe_path("fingerprint root is not a regular directory"));
     }
+    let mut records = BTreeMap::new();
+    walk_project_tree(root, |event| match event {
+        ProjectTreeEvent::Entry(entry) => {
+            if policy.excludes(&entry.relative) {
+                return Ok(false);
+            }
+            if entry.metadata.is_dir() {
+                let relative = normalize_relative(&entry.relative)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.message))?;
+                records.insert(relative, "directory".into());
+                Ok(true)
+            } else if entry.metadata.is_file() {
+                let digest = hash_file(&entry.source)
+                    .map_err(|error| io::Error::new(io::ErrorKind::Other, error.message))?;
+                let relative = normalize_relative(&entry.relative)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.message))?;
+                records.insert(relative, digest);
+                Ok(false)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "fingerprint contains an unsupported filesystem entry",
+                ))
+            }
+        }
+        ProjectTreeEvent::Issue(issue) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            project_link_issue_reason(&issue),
+        )),
+    })
+    .map_err(|error| backup_io("fingerprint", error))?;
 
     let mut hasher = Sha256::new();
     for (path, digest) in records {
@@ -232,16 +423,36 @@ pub fn build_backup_args(
     args
 }
 
+fn can_reuse_cached_snapshot(previous: &BackupState, fingerprint: &str) -> bool {
+    let manifest = &previous.snapshot.manifest;
+    previous.fingerprint == fingerprint
+        && previous.snapshot.complete
+        && manifest
+            .exclusions
+            .iter()
+            .chain(&manifest.notices)
+            .chain(&manifest.integrity_warnings)
+            .chain(&manifest.missing)
+            .all(|issue| issue.kind != BackupIssueKind::LegacyUnknown)
+}
+
 pub fn backup_local(
     request: LocalBackupRequest,
     executable: &Path,
 ) -> Result<LocalSnapshot, RehomeError> {
     validate_request(&request)?;
-    let fingerprint = fingerprint_sources(&request.codex_home, &request.project_paths)?;
+    let git_sources = related_git_sources(&request)?;
+    // An unreadable/unsupported source must never hit the complete-snapshot
+    // cache. Staging records the individual missing entries in a partial backup.
+    let source_fingerprint =
+        fingerprint_sources(&request.codex_home, &request.project_paths, &git_sources).ok();
+    let fingerprint = source_fingerprint
+        .clone()
+        .unwrap_or_else(|| format!("partial-{}", Uuid::new_v4()));
     if request.repository.is_dir() && repository_has_entries(&request.repository)? {
         ensure_repository(&request.repository, &request.password, executable)?;
         if let Some(previous) = read_state(&request.repository)? {
-            if previous.fingerprint == fingerprint && previous.snapshot.complete {
+            if source_fingerprint.is_some() && can_reuse_cached_snapshot(&previous, &fingerprint) {
                 return Ok(previous.snapshot);
             }
         }
@@ -258,33 +469,31 @@ pub fn backup_local(
     for (index, project) in request.project_paths.iter().enumerate() {
         let project_id = stable_project_id(project, index);
         let destination = payload.join("projects").join(project_id.to_string());
-        if project.exists() {
-            stage_tree(project, &destination, &mut stats)?;
-            stage_related_git_data(project, &payload, &project_id.to_string(), &mut stats)?;
-        } else {
-            stats.missing.push(BackupIssue {
-                path: project.display().to_string(),
-                reason: "selected project path is missing".to_owned(),
-                bytes: 0,
-            });
-        }
+        stage_tree(project, &destination, &mut stats, SourcePolicy::Project)?;
     }
-    if request.codex_home.exists() {
-        stage_tree(&request.codex_home, &payload.join("codex"), &mut stats)?;
-    } else {
-        stats.missing.push(BackupIssue {
-            path: request.codex_home.display().to_string(),
-            reason: "selected Codex data location is missing".to_owned(),
-            bytes: 0,
-        });
+    for (source, destination) in &git_sources {
+        stage_tree(
+            source,
+            &payload.join(destination),
+            &mut stats,
+            SourcePolicy::Project,
+        )?;
+        stats.git_metadata_paths.push(source.display().to_string());
     }
+    stage_tree(
+        &request.codex_home,
+        &payload.join("codex"),
+        &mut stats,
+        SourcePolicy::Codex,
+    )?;
 
     let logical_backup_id = Uuid::new_v4();
-    let missing = stats.missing;
-    let integrity_status = if missing.is_empty() {
-        "complete".to_owned()
-    } else {
+    let integrity_status = if !stats.missing.is_empty() {
         "partial".to_owned()
+    } else if !stats.notices.is_empty() || !stats.integrity_warnings.is_empty() {
+        "warning".to_owned()
+    } else {
+        "complete".to_owned()
     };
     let manifest = BackupManifest {
         format: BACKUP_FORMAT.to_owned(),
@@ -306,7 +515,9 @@ pub fn backup_local(
         byte_count: stats.bytes,
         fingerprint: fingerprint.clone(),
         exclusions: stats.exclusions,
-        missing,
+        notices: stats.notices,
+        integrity_warnings: stats.integrity_warnings,
+        missing: stats.missing,
         integrity_status,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
@@ -410,10 +621,8 @@ pub fn list_local_snapshots(
         ];
         if let Ok(stats) = run_restic_with_password(executable, args, password) {
             if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&stats.stdout) {
-                summary.file_count = value
-                    .get("total_file_count")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(summary.file_count);
+                // `stats.total_file_count` includes directories and must not
+                // overwrite the source-file count from snapshot metadata.
                 summary.byte_count = value
                     .get("total_size")
                     .and_then(serde_json::Value::as_u64)
@@ -425,6 +634,17 @@ pub fn list_local_snapshots(
 }
 
 pub fn restore_local(
+    snapshot: &str,
+    repository: &Path,
+    password: &str,
+    target: &Path,
+    executable: &Path,
+) -> Result<LocalRestoreReport, RehomeError> {
+    restore_local_inner(snapshot, repository, password, target, executable)
+        .map_err(as_restore_error)
+}
+
+fn restore_local_inner(
     snapshot: &str,
     repository: &Path,
     password: &str,
@@ -482,8 +702,25 @@ pub fn restore_local(
         restored_files: restored_files.0,
         restored_bytes,
         complete: manifest.missing.is_empty(),
+        exclusions: manifest.exclusions,
+        notices: manifest.notices,
+        integrity_warnings: manifest.integrity_warnings,
+        integrity_status: manifest.integrity_status,
         missing: manifest.missing,
     })
+}
+
+fn as_restore_error(error: RehomeError) -> RehomeError {
+    if error.code == ErrorCode::BackupFailed {
+        RehomeError::new(
+            ErrorCode::RestoreFailed,
+            error
+                .message
+                .replacen("backup engine failed", "restore engine failed", 1),
+        )
+    } else {
+        error
+    }
 }
 
 fn validate_request(request: &LocalBackupRequest) -> Result<(), RehomeError> {
@@ -493,10 +730,9 @@ fn validate_request(request: &LocalBackupRequest) -> Result<(), RehomeError> {
             "a recovery password is required before creating a local backup",
         ));
     }
-    if request.project_paths.is_empty() {
-        return Err(RehomeError::new(
-            ErrorCode::ConfigInvalid,
-            "select at least one project before creating a local backup",
+    if !request.repository.is_absolute() {
+        return Err(unsafe_path(
+            "backup repository must be an absolute local path",
         ));
     }
     for source in request
@@ -504,8 +740,16 @@ fn validate_request(request: &LocalBackupRequest) -> Result<(), RehomeError> {
         .iter()
         .chain(std::iter::once(&request.codex_home))
     {
+        if !source.is_absolute() {
+            return Err(unsafe_path("backup sources must be absolute local paths"));
+        }
         if paths_overlap(source, &request.repository) {
             return Err(unsafe_path("backup repository overlaps a selected source"));
+        }
+    }
+    for project in &request.project_paths {
+        if paths_overlap(project, &request.codex_home) {
+            return Err(unsafe_path("project selection overlaps Codex data"));
         }
     }
     Ok(())
@@ -515,124 +759,202 @@ fn stage_tree(
     source: &Path,
     destination: &Path,
     stats: &mut StageStats,
+    policy: SourcePolicy,
 ) -> Result<(), RehomeError> {
-    let mut entries = WalkDir::new(source).follow_links(false).into_iter();
-    while let Some(entry) = entries.next() {
-        let entry = entry.map_err(|error| backup_io("scan selected source", error))?;
-        let relative = entry
-            .path()
-            .strip_prefix(source)
-            .map_err(|_| unsafe_path("selected source escaped its root"))?;
-        if relative.as_os_str().is_empty() {
-            continue;
-        }
-        let metadata = fs::symlink_metadata(entry.path())
-            .map_err(|error| backup_io("read selected source metadata", error))?;
-        if metadata.file_type().is_symlink() {
-            stats.missing.push(BackupIssue {
-                path: entry.path().display().to_string(),
-                reason: "symbolic link or filesystem redirect was not followed".to_owned(),
-                bytes: 0,
-            });
-            continue;
-        }
-        if is_excluded_backup_path(relative) {
-            stats.exclusions.push(BackupIssue {
-                path: relative.display().to_string(),
-                reason: "credential, cache, dependency or runtime data".to_owned(),
-                bytes: metadata.len(),
-            });
-            if metadata.is_dir() {
-                entries.skip_current_dir();
-            }
-            continue;
-        }
-        if metadata.is_dir() {
-            fs::create_dir_all(destination.join(relative))
-                .map_err(|error| backup_io("create staged directory", error))?;
-            continue;
-        }
-        if !metadata.is_file() {
-            continue;
-        }
-        let target = if is_sqlite_sidecar(entry.path()) && sqlite_base_exists(entry.path())? {
-            destination.join(SQLITE_SIDECAR_ROOT).join(relative)
-        } else {
-            destination.join(relative)
-        };
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|error| backup_io("create staged parent", error))?;
-        }
-        if is_sqlite_database(entry.path())? {
-            copy_sqlite_database(entry.path(), &target)?;
-        } else if fs::hard_link(entry.path(), &target).is_err() {
-            fs::copy(entry.path(), &target)
-                .map_err(|error| backup_io("copy selected file to staging", error))?;
-        }
-        if is_jsonl_file(entry.path()) {
-            match inspect_jsonl(entry.path(), metadata.len()) {
-                Ok(Some(issue)) => stats.missing.push(issue),
-                Ok(None) => {}
-                Err(error) => stats.missing.push(BackupIssue {
-                    path: entry.path().display().to_string(),
-                    reason: format!("JSONL could not be checked: {}", error.message),
-                    bytes: metadata.len(),
-                }),
-            }
-        }
-        stats.files += 1;
-        stats.bytes = stats.bytes.saturating_add(metadata.len());
+    if has_redirect_ancestor(source).unwrap_or(true) || !source.is_dir() {
+        stats.missing.push(backup_issue(
+            source,
+            "source is unavailable, not a directory, or contains a filesystem redirect",
+            0,
+            BackupIssueKind::MissingSource,
+        ));
+        return Ok(());
     }
-    Ok(())
+    fs::create_dir_all(destination).map_err(|error| backup_io("create staged root", error))?;
+    walk_project_tree(source, |event| match event {
+        ProjectTreeEvent::Issue(issue) => {
+            stats.missing.push(project_link_issue(&issue));
+            Ok(false)
+        }
+        ProjectTreeEvent::Entry(entry) => {
+            let relative = &entry.relative;
+            if policy == SourcePolicy::Codex {
+                let disposition = codex_path_disposition(relative);
+                match disposition {
+                    CodexPathDisposition::SecurityExclusion => {
+                        stats.exclusions.push(backup_issue(
+                            relative,
+                            "Codex credential data was excluded",
+                            entry.metadata.len(),
+                            BackupIssueKind::SecurityExclusion,
+                        ));
+                    }
+                    CodexPathDisposition::Notice(kind) => {
+                        stats.notices.push(backup_issue(
+                            relative,
+                            "Codex cache or runtime data was not backed up",
+                            entry.metadata.len(),
+                            kind,
+                        ));
+                    }
+                    CodexPathDisposition::Include => {}
+                }
+                if disposition != CodexPathDisposition::Include {
+                    return Ok(false);
+                }
+            }
+            if entry.metadata.is_dir() {
+                if let Err(error) = fs::create_dir_all(destination.join(relative)) {
+                    stats.missing.push(backup_issue(
+                        relative,
+                        format!("could not create staged directory: {error}"),
+                        0,
+                        BackupIssueKind::CopyFailure,
+                    ));
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
+            if !entry.metadata.is_file() {
+                stats.missing.push(backup_issue(
+                    &entry.source,
+                    "unsupported filesystem entry",
+                    0,
+                    BackupIssueKind::UnsupportedEntry,
+                ));
+                return Ok(false);
+            }
+            let sidecar_base_exists =
+                if policy == SourcePolicy::Codex && is_sqlite_sidecar(&entry.source) {
+                    sqlite_base_exists(&entry.source)
+                        .map_err(|error| io::Error::other(error.message))?
+                } else {
+                    false
+                };
+            let target = if sidecar_base_exists {
+                destination.join(SQLITE_SIDECAR_ROOT).join(relative)
+            } else {
+                destination.join(relative)
+            };
+            if let Some(parent) = target.parent() {
+                if let Err(error) = fs::create_dir_all(parent) {
+                    stats.missing.push(backup_issue(
+                        &entry.source,
+                        format!("could not create staged parent: {error}"),
+                        entry.metadata.len(),
+                        BackupIssueKind::CopyFailure,
+                    ));
+                    return Ok(false);
+                }
+            }
+            let copied = if policy == SourcePolicy::Codex {
+                match is_sqlite_database(&entry.source) {
+                    Ok(true) => copy_sqlite_database(&entry.source, &target),
+                    Ok(false) => fs::copy(&entry.source, &target)
+                        .map(|_| ())
+                        .map_err(|error| backup_io("copy selected file to staging", error)),
+                    Err(error) => Err(error),
+                }
+            } else {
+                fs::copy(&entry.source, &target)
+                    .map(|_| ())
+                    .map_err(|error| backup_io("copy selected file to staging", error))
+            };
+            if let Err(error) = copied {
+                let _ = fs::remove_file(&target);
+                stats.missing.push(backup_issue(
+                    &entry.source,
+                    format!(
+                        "source file could not be copied consistently: {}",
+                        error.message
+                    ),
+                    entry.metadata.len(),
+                    BackupIssueKind::CopyFailure,
+                ));
+                return Ok(false);
+            }
+            if policy == SourcePolicy::Codex && is_jsonl_file(&entry.source) {
+                match inspect_jsonl(&target, entry.metadata.len()) {
+                    Ok(Some(mut issue)) => {
+                        issue.path = entry.source.display().to_string();
+                        stats.integrity_warnings.push(issue);
+                    }
+                    Ok(None) => {}
+                    Err(error) => stats.integrity_warnings.push(backup_issue(
+                        &entry.source,
+                        format!("JSONL could not be checked: {}", error.message),
+                        entry.metadata.len(),
+                        BackupIssueKind::JsonlIntegrity,
+                    )),
+                }
+            }
+            stats.files += 1;
+            stats.bytes = stats.bytes.saturating_add(entry.metadata.len());
+            Ok(false)
+        }
+    })
+    .map_err(|error| backup_io("walk selected source", error))
 }
 
-fn stage_related_git_data(
-    project: &Path,
-    payload: &Path,
-    project_id: &str,
-    stats: &mut StageStats,
-) -> Result<(), RehomeError> {
-    let git_marker = project.join(".git");
-    if !git_marker.is_file() {
-        return Ok(());
-    }
-    let marker = fs::read_to_string(&git_marker)
-        .map_err(|error| backup_io("read Git worktree marker", error))?;
-    let Some(pointer) = marker.lines().find_map(|line| line.strip_prefix("gitdir:")) else {
-        return Ok(());
-    };
-    let gitdir = PathBuf::from(pointer.trim());
-    let gitdir = if gitdir.is_absolute() {
-        gitdir
-    } else {
-        project.join(gitdir)
-    };
-    if !gitdir.is_dir() {
-        stats.missing.push(BackupIssue {
-            path: gitdir.display().to_string(),
-            reason: "Git worktree metadata directory is missing".to_owned(),
-            bytes: 0,
-        });
-        return Ok(());
-    }
-    let base = payload.join("git-metadata").join(project_id);
-    stage_tree(&gitdir, &base.join("worktree"), stats)?;
-    stats.git_metadata_paths.push(gitdir.display().to_string());
-    let commondir_file = gitdir.join("commondir");
-    if commondir_file.is_file() {
-        let commondir = fs::read_to_string(&commondir_file)
-            .map_err(|error| backup_io("read Git common directory marker", error))?;
-        let common = gitdir.join(commondir.trim());
-        if common.is_dir() && common != gitdir {
-            stage_tree(&common, &base.join("common"), stats)?;
-            stats.git_metadata_paths.push(common.display().to_string());
-        } else {
-            stats.missing.push(BackupIssue {
-                path: common.display().to_string(),
-                reason: "Git common directory for the worktree is missing".to_owned(),
-                bytes: 0,
-            });
+fn related_git_sources(
+    request: &LocalBackupRequest,
+) -> Result<Vec<(PathBuf, PathBuf)>, RehomeError> {
+    let mut sources = Vec::new();
+    for (index, project) in request.project_paths.iter().enumerate() {
+        if has_redirect_ancestor(project).unwrap_or(true) {
+            continue;
         }
+        let git_marker = project.join(".git");
+        if !fs::symlink_metadata(&git_marker)
+            .map(|metadata| metadata.is_file() && !is_filesystem_redirect(&metadata))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let marker = fs::read_to_string(&git_marker)
+            .map_err(|error| backup_io("read Git worktree marker", error))?;
+        let Some(pointer) = marker.lines().find_map(|line| line.strip_prefix("gitdir:")) else {
+            continue;
+        };
+        let gitdir = PathBuf::from(pointer.trim());
+        let gitdir = if gitdir.is_absolute() {
+            gitdir
+        } else {
+            project.join(gitdir)
+        };
+        validate_git_source(&gitdir, request)?;
+        let base = Path::new("git-metadata").join(stable_project_id(project, index).to_string());
+        sources.push((gitdir.clone(), base.join("worktree")));
+        let commondir_file = gitdir.join("commondir");
+        if commondir_file.is_file() && !has_redirect_ancestor(&commondir_file).unwrap_or(true) {
+            let commondir = fs::read_to_string(&commondir_file)
+                .map_err(|error| backup_io("read Git common directory marker", error))?;
+            let common = gitdir.join(commondir.trim());
+            validate_git_source(&common, request)?;
+            if resolved_path(&common)? != resolved_path(&gitdir)? {
+                sources.push((common, base.join("common")));
+            }
+        }
+    }
+    Ok(sources)
+}
+
+fn validate_git_source(source: &Path, request: &LocalBackupRequest) -> Result<(), RehomeError> {
+    if paths_overlap(source, &request.codex_home) || paths_overlap(source, &request.repository) {
+        return Err(unsafe_path(
+            "Git metadata overlaps protected Codex data or backup repository",
+        ));
+    }
+    // An external Git pointer is allowed only for an actual Git metadata tree.
+    // Missing/redirected trees are left to staging to report as partial.
+    if !has_redirect_ancestor(source).unwrap_or(true)
+        && source.is_dir()
+        && (!source.join("HEAD").is_file()
+            || !(source.join("objects").is_dir() || source.join("commondir").is_file()))
+    {
+        return Err(unsafe_path(
+            "Git pointer does not identify a Git metadata directory",
+        ));
     }
     Ok(())
 }
@@ -646,14 +968,15 @@ fn copy_tree_for_restore(source: &Path, destination: &Path) -> Result<(u64, u64)
             .path()
             .strip_prefix(source)
             .map_err(|_| unsafe_path("restored payload escaped its root"))?;
-        if relative.as_os_str().is_empty() || relative == Path::new("manifest.json") {
+        if relative.as_os_str().is_empty() {
             continue;
         }
+        let internal_manifest = relative == Path::new("manifest.json");
         let relative = normalize_relative(relative)?;
         let target = destination.join(&relative);
         let metadata = fs::symlink_metadata(entry.path())
             .map_err(|error| backup_io("read restored payload metadata", error))?;
-        if metadata.file_type().is_symlink() {
+        if is_filesystem_redirect(&metadata) {
             return Err(unsafe_path(
                 "restored payload contains a filesystem redirect",
             ));
@@ -666,13 +989,23 @@ fn copy_tree_for_restore(source: &Path, destination: &Path) -> Result<(u64, u64)
                 fs::create_dir_all(parent)
                     .map_err(|error| backup_io("create restored parent", error))?;
             }
-            let temporary = target.with_extension("enhe-partial");
-            fs::copy(entry.path(), &temporary)
+            let temporary = NamedTempFile::new_in(
+                target
+                    .parent()
+                    .ok_or_else(|| unsafe_path("restored file has no parent"))?,
+            )
+            .map_err(|error| backup_io("create restored temporary file", error))?;
+            fs::copy(entry.path(), temporary.path())
                 .map_err(|error| backup_io("write restored file", error))?;
-            fs::rename(&temporary, &target)
+            temporary
+                .persist_noclobber(&target)
                 .map_err(|error| backup_io("commit restored file", error))?;
-            files += 1;
-            bytes = bytes.saturating_add(metadata.len());
+            // Retain recovery metadata without inflating ordinary source counts.
+            // Project-owned manifest.json files live below projects/<id>/.
+            if !internal_manifest {
+                files += 1;
+                bytes = bytes.saturating_add(metadata.len());
+            }
         }
     }
     repair_worktree_layout(destination)?;
@@ -722,16 +1055,13 @@ fn inspect_jsonl(path: &Path, bytes: u64) -> Result<Option<BackupIssue>, RehomeE
         if record.is_empty() {
             continue;
         }
-        if record.len() > MAX_JSONL_RECORD_BYTES
-            || serde_json::from_slice::<serde_json::Value>(record).is_err()
-        {
-            return Ok(Some(BackupIssue {
-                path: path.display().to_string(),
-                reason: format!(
-                    "JSONL contains an incomplete or invalid record at line {line_number}"
-                ),
+        if serde_json::from_slice::<serde_json::Value>(record).is_err() {
+            return Ok(Some(backup_issue(
+                path,
+                format!("JSONL contains an incomplete or invalid record at line {line_number}"),
                 bytes,
-            }));
+                BackupIssueKind::JsonlIntegrity,
+            )));
         }
     }
     Ok(None)
@@ -914,6 +1244,15 @@ fn ensure_repository(
         run_restic_with_password(executable, args, password)?;
         return Ok(());
     }
+    if !has_restic_repository_layout(repository) {
+        return Err(RehomeError::new(
+            ErrorCode::BackupRepositoryInvalid,
+            format!(
+                "the selected directory is not a restic repository: {}",
+                repository.display()
+            ),
+        ));
+    }
     let args = vec![
         OsString::from("--repo"),
         repository.as_os_str().to_owned(),
@@ -943,6 +1282,13 @@ fn repository_has_entries(repository: &Path) -> Result<bool, RehomeError> {
         .transpose()
         .map_err(|error| backup_io("inspect backup repository", error))?
         .is_some())
+}
+
+fn has_restic_repository_layout(repository: &Path) -> bool {
+    repository.join("config").is_file()
+        && ["data", "index", "keys", "locks", "snapshots"]
+            .iter()
+            .all(|entry| repository.join(entry).is_dir())
 }
 
 fn run_restic_with_password(
@@ -1001,22 +1347,32 @@ fn run_restic_with_password_in_dir(
     let mut command = Command::new(executable);
     command.current_dir(working_directory);
     command.args(prepared);
+    // A GUI backup must not inherit console control events from the process
+    // that launched the app. Restic treats SIGINT/SIGTERM as a cancellation
+    // request and exits with code 130, even when the user never clicked
+    // cancel. Keep stdin detached as well because all required input is
+    // supplied through the temporary password file.
+    command.stdin(Stdio::null());
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     let output = command
         .output()
         .map_err(|error| engine_unavailable(executable, error))?;
     if !output.status.success() {
-        return Err(backup_engine_failed(output.status.code()));
+        return Err(backup_engine_failed(
+            output.status.code(),
+            &output.stderr,
+            password_file.path(),
+        ));
     }
     Ok(EngineOutput {
         stdout: output.stdout,
-        stderr: output.stderr,
     })
 }
 
 #[derive(Debug)]
 struct EngineOutput {
     stdout: Vec<u8>,
-    stderr: Vec<u8>,
 }
 
 fn parse_snapshot_id(bytes: &[u8]) -> Result<String, RehomeError> {
@@ -1054,10 +1410,12 @@ fn parse_snapshot_summaries(bytes: &[u8]) -> Result<Vec<LocalSnapshotSummary>, R
             tag.strip_prefix("logical_backup_id=")
                 .and_then(|id| Uuid::parse_str(id).ok())
         });
-        let complete = tags
+        let integrity_status = tags
             .iter()
             .find_map(|tag| tag.strip_prefix("integrity_status="))
-            .map_or(true, |status| status == "complete");
+            .unwrap_or("complete")
+            .to_owned();
+        let complete = integrity_status != "partial";
         summaries.push(LocalSnapshotSummary {
             logical_backup_id,
             restic_snapshot_id: snapshot_id.to_owned(),
@@ -1068,14 +1426,17 @@ fn parse_snapshot_summaries(bytes: &[u8]) -> Result<Vec<LocalSnapshotSummary>, R
                 .to_owned(),
             file_count: value
                 .get("summary")
-                .and_then(|summary| summary.get("files_new"))
+                .and_then(|summary| summary.get("total_files_processed"))
                 .and_then(serde_json::Value::as_u64)
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                // Each ENHE payload contains one additional internal manifest.
+                .saturating_sub(1),
             byte_count: value
                 .get("summary")
                 .and_then(|summary| summary.get("bytes_added"))
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or_default(),
+            integrity_status,
             complete,
         });
     }
@@ -1104,19 +1465,26 @@ fn validate_target_directory(target: &Path, repository: &Path) -> Result<(), Reh
     Ok(())
 }
 
-fn fingerprint_sources(codex_home: &Path, projects: &[PathBuf]) -> Result<String, RehomeError> {
-    let mut roots = projects.to_vec();
-    roots.push(codex_home.to_path_buf());
-    roots.sort_by(|left, right| left.to_string_lossy().cmp(&right.to_string_lossy()));
+fn fingerprint_sources(
+    codex_home: &Path,
+    projects: &[PathBuf],
+    git_sources: &[(PathBuf, PathBuf)],
+) -> Result<String, RehomeError> {
+    let roots = projects
+        .iter()
+        .map(|root| (root.as_path(), SourcePolicy::Project))
+        .chain(
+            git_sources
+                .iter()
+                .map(|(root, _)| (root.as_path(), SourcePolicy::Project)),
+        )
+        .chain(std::iter::once((codex_home, SourcePolicy::Codex)));
     let mut hasher = Sha256::new();
-    for root in roots {
+    hasher.update(b"full-project-policy-v1\0");
+    for (root, policy) in roots {
         hasher.update(root.to_string_lossy().as_bytes());
         hasher.update([0]);
-        if root.exists() {
-            hasher.update(file_fingerprint(&root)?.as_bytes());
-        } else {
-            hasher.update(b"missing");
-        }
+        hasher.update(fingerprint_tree(root, policy)?.as_bytes());
         hasher.update([0]);
     }
     Ok(hex_digest(hasher.finalize()))
@@ -1154,17 +1522,40 @@ fn normalize_relative(path: &Path) -> Result<String, RehomeError> {
 }
 
 fn paths_overlap(left: &Path, right: &Path) -> bool {
-    let normalize = |path: &Path| {
-        path.canonicalize()
-            .unwrap_or_else(|_| path.to_path_buf())
-            .to_string_lossy()
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_ascii_lowercase()
-    };
-    let left = normalize(left);
-    let right = normalize(right);
-    left == right || left.starts_with(&(right.clone() + "/")) || right.starts_with(&(left + "/"))
+    match (resolved_path(left), resolved_path(right)) {
+        (Ok(left), Ok(right)) => left.starts_with(&right) || right.starts_with(&left),
+        _ => true, // Unknown boundaries must fail closed.
+    }
+}
+
+fn resolved_path(path: &Path) -> Result<PathBuf, RehomeError> {
+    let absolute = std::path::absolute(path).map_err(|error| backup_io("resolve path", error))?;
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::Prefix(_) => {
+                normalized.push(component.as_os_str());
+                continue;
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+        // Resolve each existing prefix so a nonexistent final directory cannot
+        // hide a junction/alias or an overlapping repository.
+        match fs::canonicalize(&normalized) {
+            Ok(path) => normalized = path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(backup_io("resolve path boundary", error)),
+        }
+    }
+    #[cfg(windows)]
+    {
+        normalized = PathBuf::from(normalized.to_string_lossy().to_ascii_lowercase());
+    }
+    Ok(normalized)
 }
 
 fn hash_file(path: &Path) -> Result<String, RehomeError> {
@@ -1256,41 +1647,544 @@ fn engine_unavailable(executable: &Path, error: io::Error) -> RehomeError {
     )
 }
 
-fn backup_engine_failed(exit_code: Option<i32>) -> RehomeError {
+fn backup_engine_failed(
+    exit_code: Option<i32>,
+    stderr: &[u8],
+    password_file: &Path,
+) -> RehomeError {
+    let password_file = password_file.to_string_lossy();
+    let redacted = String::from_utf8_lossy(stderr)
+        .replace(password_file.as_ref(), "<temporary-password-file>");
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let normalized = collapsed.to_ascii_lowercase();
+    let code = if normalized.contains("wrong password")
+        || normalized.contains("no key found")
+        || normalized.contains("unable to decrypt key")
+    {
+        ErrorCode::BackupPasswordRequired
+    } else if normalized.contains("repository does not exist")
+        || normalized.contains("unable to open config file")
+        || normalized.contains("is there a repository at")
+    {
+        ErrorCode::BackupRepositoryInvalid
+    } else if normalized.contains("no space left on device")
+        || normalized.contains("not enough space on the disk")
+        || normalized.contains("disk full")
+    {
+        ErrorCode::DiskSpaceInsufficient
+    } else {
+        ErrorCode::BackupFailed
+    };
+    let char_count = collapsed.chars().count();
+    let detail = if char_count > 600 {
+        let head = collapsed.chars().take(280).collect::<String>();
+        let tail = collapsed
+            .chars()
+            .skip(char_count.saturating_sub(315))
+            .collect::<String>();
+        format!("{head} … {tail}")
+    } else {
+        collapsed
+    };
+    let summary = format!(
+        "backup engine failed{}",
+        exit_code.map_or(String::new(), |code| format!(" (exit {code})"))
+    );
     RehomeError::new(
-        ErrorCode::BackupFailed,
-        format!(
-            "backup engine failed{}",
-            exit_code.map_or(String::new(), |code| format!(" (exit {code})"))
-        ),
+        code,
+        if detail.is_empty() {
+            summary
+        } else {
+            format!("{summary}: {detail}")
+        },
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{inspect_jsonl, stage_tree, StageStats};
-    use std::fs;
+    use super::{
+        can_reuse_cached_snapshot, ensure_repository, inspect_jsonl, is_filesystem_redirect,
+        parse_snapshot_summaries, redirect_notice_kind, stage_tree, BackupIssue, BackupIssueKind,
+        BackupManifest, BackupState, LocalSnapshot, SourcePolicy, StageStats, BACKUP_FORMAT,
+        BACKUP_SCHEMA_VERSION,
+    };
+    use crate::core::error::ErrorCode;
+    use std::{fs, path::Path};
     use tempfile::tempdir;
+    use uuid::Uuid;
+
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "could not create synthetic junction"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn internal_project_junction_is_materialized_as_regular_files() {
+        let source = tempdir().expect("source directory");
+        let target = source.path().join("target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("linked.txt"), b"synthetic link target").unwrap();
+        junction(&source.path().join("alias"), &target);
+        let destination = tempdir().expect("staging directory");
+        let mut stats = StageStats::default();
+
+        stage_tree(
+            source.path(),
+            destination.path(),
+            &mut stats,
+            SourcePolicy::Project,
+        )
+        .unwrap();
+
+        assert_eq!(stats.files, 2);
+        assert!(stats.missing.is_empty());
+        assert_eq!(
+            fs::read(destination.path().join("target/linked.txt")).unwrap(),
+            b"synthetic link target"
+        );
+        assert_eq!(
+            fs::read(destination.path().join("alias/linked.txt")).unwrap(),
+            b"synthetic link target"
+        );
+        assert!(!is_filesystem_redirect(
+            &fs::symlink_metadata(destination.path().join("alias/linked.txt")).unwrap()
+        ));
+        fs::remove_dir(source.path().join("alias")).unwrap();
+    }
 
     #[test]
-    fn invalid_jsonl_is_preserved_and_marked_missing() {
+    fn observed_runtime_locks_are_notices_only_for_codex_home() {
+        let source = tempdir().expect("source directory");
+        let paths = [
+            "thread-writer-locks/12345678-1234-4234-8234-123456789abc.lock",
+            "tmp/arg0/codex-arg0Synthetic7/.lock",
+        ];
+        for relative in paths {
+            let path = source.path().join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"synthetic runtime lock").unwrap();
+        }
+
+        for policy in [SourcePolicy::Codex, SourcePolicy::Project] {
+            let destination = tempdir().expect("staging directory");
+            let mut stats = StageStats::default();
+            stage_tree(source.path(), destination.path(), &mut stats, policy).unwrap();
+
+            assert!(stats.missing.is_empty());
+            assert!(stats.exclusions.is_empty());
+            assert!(stats.integrity_warnings.is_empty());
+            if policy == SourcePolicy::Codex {
+                assert_eq!(stats.notices.len(), 2);
+                assert_eq!(stats.files, 0);
+                assert_eq!(stats.bytes, 0);
+                for relative in paths {
+                    assert!(!destination.path().join(relative).exists());
+                    assert!(stats.notices.iter().any(|issue| {
+                        Path::new(&issue.path) == Path::new(relative)
+                            && issue.kind == BackupIssueKind::RuntimeEphemeral
+                    }));
+                }
+            } else {
+                assert!(stats.notices.is_empty());
+                assert_eq!(stats.files, 2);
+                for relative in paths {
+                    assert_eq!(
+                        fs::read(destination.path().join(relative)).unwrap(),
+                        b"synthetic runtime lock"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_lock_neighbors_are_retained() {
+        let source = tempdir().expect("source directory");
+        let paths = [
+            "Cargo.lock",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "arbitrary.lock",
+            "thread-writer-locks/.lock",
+            "thread-writer-locks/not-a-uuid.lock",
+            "thread-writer-locks/12345678-1234-4234-8234-123456789abg.lock",
+            "thread-writer-locks/12345678123442348234123456789abc.lock",
+            "thread-writer-locks/12345678-1234-4234-8234-123456789abc.txt",
+            "thread-writer-locks/nested/12345678-1234-4234-8234-123456789abc.lock",
+            "nested/thread-writer-locks/12345678-1234-4234-8234-123456789abc.lock",
+            "other/12345678-1234-4234-8234-123456789abc.lock",
+            "tmp/keep.txt",
+            "tmp/arg0/.lock",
+            "tmp/arg0/codex-arg0/.lock",
+            "tmp/arg0/otherSynthetic7/.lock",
+            "tmp/arg0/codex-arg0Synthetic7/keep.txt",
+            "tmp/arg0/codex-arg0Synthetic7/other.lock",
+            "tmp/arg0/codex-arg0Synthetic7/nested/.lock",
+            "tmp/arg1/codex-arg0Synthetic7/.lock",
+            "nested/tmp/arg0/codex-arg0Synthetic7/.lock",
+        ];
+        for relative in paths {
+            let path = source.path().join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"retained content").unwrap();
+        }
+
+        for policy in [SourcePolicy::Codex, SourcePolicy::Project] {
+            let destination = tempdir().expect("staging directory");
+            let mut stats = StageStats::default();
+            stage_tree(source.path(), destination.path(), &mut stats, policy).unwrap();
+
+            assert_eq!(stats.files, paths.len() as u64);
+            assert!(stats.notices.is_empty());
+            assert!(stats.missing.is_empty());
+            assert!(stats.exclusions.is_empty());
+            assert!(stats.integrity_warnings.is_empty());
+            for relative in paths {
+                assert_eq!(
+                    fs::read(destination.path().join(relative)).unwrap(),
+                    b"retained content",
+                    "fixture {relative} must be retained"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_manifest_defaults_new_issue_fields() {
+        let manifest: BackupManifest = serde_json::from_value(serde_json::json!({
+            "format": BACKUP_FORMAT,
+            "schema_version": 1,
+            "logical_backup_id": Uuid::nil(),
+            "batch_id": Uuid::nil(),
+            "created_at": "2026-09-20T00:00:00Z",
+            "app_version": "0.1.6",
+            "restic_version": "restic synthetic",
+            "source_device_id": Uuid::nil(),
+            "source_codex_home": "C:/Synthetic/.codex",
+            "project_paths": ["C:/Synthetic/project"],
+            "git_metadata_paths": [],
+            "file_count": 1,
+            "byte_count": 7,
+            "fingerprint": "synthetic",
+            "exclusions": [{"path":"auth.json","reason":"legacy exclusion","bytes":7}],
+            "missing": [],
+            "integrity_status": "complete"
+        }))
+        .expect("legacy manifest");
+
+        assert!(manifest.notices.is_empty());
+        assert!(manifest.integrity_warnings.is_empty());
+        assert_eq!(manifest.exclusions[0].kind, BackupIssueKind::LegacyUnknown);
+    }
+
+    #[test]
+    fn dependency_and_local_audit_redirects_are_notices() {
+        assert_eq!(
+            redirect_notice_kind(Path::new("node_modules/.pnpm/pkg/node_modules/pkg")),
+            Some(BackupIssueKind::RebuildableDependency)
+        );
+        assert_eq!(
+            redirect_notice_kind(Path::new(".local-audit/fixtures/reparse")),
+            Some(BackupIssueKind::TestArtifact)
+        );
+    }
+
+    #[test]
+    fn ordinary_redirect_remains_missing() {
+        assert_eq!(redirect_notice_kind(Path::new("src/shared")), None);
+    }
+
+    #[test]
+    fn legacy_issue_kinds_invalidate_cache_reuse() {
+        let legacy_issue = BackupIssue {
+            path: "auth.json".into(),
+            reason: "legacy exclusion".into(),
+            bytes: 7,
+            kind: BackupIssueKind::LegacyUnknown,
+        };
+        let mut previous = cached_state(BackupManifest {
+            format: BACKUP_FORMAT.into(),
+            schema_version: BACKUP_SCHEMA_VERSION,
+            logical_backup_id: Uuid::nil(),
+            batch_id: Uuid::nil(),
+            created_at: "2026-09-20T00:00:00Z".into(),
+            app_version: "0.1.6".into(),
+            restic_version: "restic synthetic".into(),
+            source_device_id: Uuid::nil(),
+            source_codex_home: "C:/Synthetic/.codex".into(),
+            project_paths: vec!["C:/Synthetic/project".into()],
+            git_metadata_paths: vec![],
+            file_count: 1,
+            byte_count: 7,
+            fingerprint: "synthetic".into(),
+            exclusions: vec![legacy_issue.clone()],
+            notices: vec![],
+            integrity_warnings: vec![],
+            missing: vec![],
+            integrity_status: "complete".into(),
+        });
+
+        assert!(!can_reuse_cached_snapshot(&previous, "synthetic"));
+        previous.snapshot.manifest.exclusions.clear();
+        previous
+            .snapshot
+            .manifest
+            .notices
+            .push(legacy_issue.clone());
+        assert!(!can_reuse_cached_snapshot(&previous, "synthetic"));
+        previous.snapshot.manifest.notices.clear();
+        previous
+            .snapshot
+            .manifest
+            .integrity_warnings
+            .push(legacy_issue.clone());
+        assert!(!can_reuse_cached_snapshot(&previous, "synthetic"));
+        previous.snapshot.manifest.integrity_warnings.clear();
+        previous.snapshot.manifest.missing.push(legacy_issue);
+        assert!(!can_reuse_cached_snapshot(&previous, "synthetic"));
+    }
+
+    #[test]
+    fn current_typed_issue_kinds_allow_cache_reuse() {
+        let mut previous = cached_state(BackupManifest {
+            format: BACKUP_FORMAT.into(),
+            schema_version: BACKUP_SCHEMA_VERSION,
+            logical_backup_id: Uuid::nil(),
+            batch_id: Uuid::nil(),
+            created_at: "2026-09-20T00:00:00Z".into(),
+            app_version: "0.1.6".into(),
+            restic_version: "restic synthetic".into(),
+            source_device_id: Uuid::nil(),
+            source_codex_home: "C:/Synthetic/.codex".into(),
+            project_paths: vec!["C:/Synthetic/project".into()],
+            git_metadata_paths: vec![],
+            file_count: 1,
+            byte_count: 7,
+            fingerprint: "synthetic".into(),
+            exclusions: vec![BackupIssue {
+                path: "auth.json".into(),
+                reason: "credential excluded".into(),
+                bytes: 7,
+                kind: BackupIssueKind::SecurityExclusion,
+            }],
+            notices: vec![],
+            integrity_warnings: vec![],
+            missing: vec![],
+            integrity_status: "complete".into(),
+        });
+
+        assert!(can_reuse_cached_snapshot(&previous, "synthetic"));
+        previous.snapshot.manifest.exclusions.clear();
+        assert!(can_reuse_cached_snapshot(&previous, "synthetic"));
+    }
+
+    fn cached_state(manifest: BackupManifest) -> BackupState {
+        BackupState {
+            fingerprint: manifest.fingerprint.clone(),
+            snapshot: LocalSnapshot {
+                logical_backup_id: manifest.logical_backup_id,
+                restic_snapshot_id: "snapshot".into(),
+                manifest,
+                complete: true,
+            },
+        }
+    }
+
+    #[test]
+    fn rejects_non_repository_directory_without_modifying_it() {
+        let repository = tempdir().unwrap();
+        let sentinel = repository.path().join("keep.txt");
+        fs::write(
+            repository.path().join("config"),
+            b"not a complete repository",
+        )
+        .unwrap();
+        fs::write(&sentinel, b"existing user data").unwrap();
+
+        let error = ensure_repository(
+            repository.path(),
+            "synthetic-password",
+            &repository.path().join("missing-restic.exe"),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.code, ErrorCode::BackupRepositoryInvalid);
+        assert_eq!(fs::read(sentinel).unwrap(), b"existing user data");
+    }
+
+    #[test]
+    fn valid_repository_layout_reaches_restic_validation() {
+        let repository = tempdir().unwrap();
+        fs::write(repository.path().join("config"), b"synthetic config").unwrap();
+        for directory in ["data", "index", "keys", "locks", "snapshots"] {
+            fs::create_dir(repository.path().join(directory)).unwrap();
+        }
+
+        let error = ensure_repository(
+            repository.path(),
+            "synthetic-password",
+            &repository.path().join("missing-restic.exe"),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.code, ErrorCode::BackupEngineUnavailable);
+    }
+
+    #[test]
+    fn classifies_restic_failures_and_redacts_the_password_file_path() {
+        let password_file = std::path::Path::new(r"C:\Temp\secret-password.txt");
+        for (stderr, expected) in [
+            (
+                "Fatal: wrong password or no key found",
+                ErrorCode::BackupPasswordRequired,
+            ),
+            (
+                "Fatal: repository does not exist: unable to open config file",
+                ErrorCode::BackupRepositoryInvalid,
+            ),
+            (
+                "write failed: There is not enough space on the disk",
+                ErrorCode::DiskSpaceInsufficient,
+            ),
+        ] {
+            let error = super::backup_engine_failed(Some(10), stderr.as_bytes(), password_file);
+            assert_eq!(error.code, expected, "stderr: {stderr}");
+        }
+
+        let error = super::backup_engine_failed(
+            Some(1),
+            format!("unexpected failure reading {}", password_file.display()).as_bytes(),
+            password_file,
+        );
+        assert_eq!(error.code, ErrorCode::BackupFailed);
+        assert!(!error.message.contains(&password_file.display().to_string()));
+        assert!(error.message.contains("<temporary-password-file>"));
+
+        let delayed_failure = format!(
+            "{} Fatal: wrong password or no key found",
+            "non-fatal warning ".repeat(80)
+        );
+        let error = super::backup_engine_failed(Some(1), delayed_failure.as_bytes(), password_file);
+        assert_eq!(error.code, ErrorCode::BackupPasswordRequired);
+        assert!(error.message.contains("wrong password or no key found"));
+    }
+
+    #[test]
+    fn keeps_the_beginning_of_long_engine_errors_for_root_cause_diagnostics() {
+        let password_file = std::path::Path::new(r"C:\Temp\secret-password.txt");
+        let stderr = format!(
+            "unable to refresh lock in time; source read failed{}",
+            " warning".repeat(120)
+        );
+        let error = super::backup_engine_failed(Some(130), stderr.as_bytes(), password_file);
+
+        assert!(error.message.contains("unable to refresh lock in time"));
+        assert!(error.message.contains("warning"));
+    }
+
+    #[test]
+    fn restored_manifest_never_overwrites_an_existing_file() {
+        let source = tempdir().unwrap();
+        let destination = tempdir().unwrap();
+        fs::write(source.path().join("manifest.json"), b"new manifest").unwrap();
+        fs::write(
+            destination.path().join("manifest.json"),
+            b"existing manifest",
+        )
+        .unwrap();
+        assert!(super::copy_tree_for_restore(source.path(), destination.path()).is_err());
+        assert_eq!(
+            fs::read(destination.path().join("manifest.json")).unwrap(),
+            b"existing manifest"
+        );
+    }
+
+    #[test]
+    fn full_file_restore_preserves_files_named_like_temporary_outputs() {
+        let source = tempdir().unwrap();
+        let destination = tempdir().unwrap();
+        fs::write(source.path().join("same.enhe-partial"), b"first").unwrap();
+        fs::write(source.path().join("same.txt"), b"second").unwrap();
+        super::copy_tree_for_restore(source.path(), destination.path()).unwrap();
+        assert_eq!(
+            fs::read(destination.path().join("same.enhe-partial")).unwrap(),
+            b"first"
+        );
+        assert_eq!(
+            fs::read(destination.path().join("same.txt")).unwrap(),
+            b"second"
+        );
+    }
+
+    #[test]
+    fn snapshot_file_count_includes_unchanged_files_but_not_internal_manifest() {
+        let summaries = parse_snapshot_summaries(
+            br#"[{"id":"12345678","summary":{"files_new":1,"files_changed":2,"files_unmodified":8,"total_files_processed":11}}]"#,
+        )
+        .unwrap();
+        assert_eq!(summaries[0].file_count, 10);
+    }
+
+    #[test]
+    fn warning_snapshot_summary_remains_complete() {
+        let summaries =
+            parse_snapshot_summaries(br#"[{"id":"12345678","tags":["integrity_status=warning"]}]"#)
+                .unwrap();
+
+        assert_eq!(summaries[0].integrity_status, "warning");
+        assert!(summaries[0].complete);
+    }
+
+    #[test]
+    fn large_valid_jsonl_is_not_an_issue() {
+        let root = tempdir().expect("temp directory");
+        let path = root.path().join("large.jsonl");
+        let value = serde_json::json!({"text": "x".repeat(8 * 1024 * 1024 + 1)});
+        fs::write(&path, format!("{}\n", value)).expect("write large JSONL");
+
+        assert_eq!(
+            inspect_jsonl(&path, fs::metadata(&path).unwrap().len()).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn invalid_jsonl_is_preserved_as_integrity_warning() {
         let root = tempdir().expect("source directory");
         let destination = tempdir().expect("staging directory");
-        let source = root.path().join("session.jsonl");
         fs::write(
-            &source,
+            root.path().join("session.jsonl"),
             br#"{"ok":true}
 {"incomplete":"#,
         )
         .expect("write JSONL fixture");
 
         let mut stats = StageStats::default();
-        stage_tree(root.path(), destination.path(), &mut stats).expect("stage JSONL");
+        stage_tree(
+            root.path(),
+            destination.path(),
+            &mut stats,
+            SourcePolicy::Codex,
+        )
+        .expect("stage JSONL");
 
         assert!(destination.path().join("session.jsonl").is_file());
         assert_eq!(stats.files, 1);
-        assert_eq!(stats.missing.len(), 1);
-        assert!(stats.missing[0].reason.contains("line 2"));
-        assert!(inspect_jsonl(&source, 24).unwrap().is_some());
+        assert!(stats.missing.is_empty());
+        assert_eq!(stats.integrity_warnings.len(), 1);
+        assert_eq!(
+            stats.integrity_warnings[0].kind,
+            BackupIssueKind::JsonlIntegrity
+        );
     }
 }
